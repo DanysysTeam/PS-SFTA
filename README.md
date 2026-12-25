@@ -71,6 +71,24 @@ powershell -ExecutionPolicy Bypass -command "& { [Net.ServicePointManager]::Secu
 
 ```
 
+### Windows 11 24H2 / 26H2 (`UserChoiceLatest` Fallback)
+
+On newer Windows 11 builds where `UserChoiceLatest` overrides legacy `UserChoice`, redirect the locked `ProgId` under `HKCU\Software\Classes`:
+
+```powershell
+. .\SFTA.ps1
+Set-ClassesFallback -ProgId ChromeHTML -Target http -Protocol
+Set-ClassesFallback -ProgId ChromeHTML -Target https -Protocol
+Set-ClassesFallback -ProgId ChromeHTML -Target .htm
+Set-ClassesFallback -ProgId ChromeHTML -Target .html
+```
+
+To revert the redirect:
+
+```powershell
+Reset-ClassesFallback -LockedProgId MSEdgeHTM
+```
+
 
 
 ## Release History
