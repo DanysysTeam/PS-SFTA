@@ -767,3 +767,70 @@ function Set-PTA {
 
   Set-FTA -ProgId $ProgId -Protocol $Protocol -Icon $Icon
 }
+
+function Get-UserChoiceLatestProgId {
+    [CmdletBinding()]
+    param (
+        [Parameter(Mandatory = $true)]
+        [string]$Target,
+        [switch]$Protocol
+    )
+
+    $basePath = if ($Protocol) {
+        "HKCU:\Software\Microsoft\Windows\Shell\Associations\UrlAssociations\$Target\UserChoiceLatest\ProgId"
+    } else {
+        "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\$Target\UserChoiceLatest\ProgId"
+    }
+
+    (Get-ItemProperty -Path $basePath -ErrorAction SilentlyContinue).ProgId
+}
+
+function Set-ClassesFallback {
+    [CmdletBinding()]
+    param (
+        [Parameter(Mandatory = $true)]
+        [string]$ProgId,
+        [Parameter(Mandatory = $true)]
+        [string]$Target,
+        [switch]$Protocol
+    )
+
+    $lockedProgId = Get-UserChoiceLatestProgId -Target $Target -Protocol:$Protocol
+    if (-not $lockedProgId) {
+        Write-Warning "No UserChoiceLatest lock found for $Target; standard Set-FTA / Set-PTA is sufficient."
+        return
+    }
+    if ($lockedProgId -eq $ProgId) {
+        Write-Verbose "$Target is already bound to $ProgId."
+        return
+    }
+
+    $cmd = (Get-ItemProperty "HKCU:\Software\Classes\$ProgId\shell\open\command" -ErrorAction SilentlyContinue).'(default)'
+    if (-not $cmd) {
+        $cmd = (Get-ItemProperty "HKLM:\SOFTWARE\Classes\$ProgId\shell\open\command" -ErrorAction SilentlyContinue).'(default)'
+    }
+    if (-not $cmd) {
+        throw "Could not resolve shell\open\command for target ProgId: $ProgId"
+    }
+
+    $overridePath = "HKCU:\Software\Classes\$lockedProgId\shell\open\command"
+    New-Item -Path $overridePath -Force | Out-Null
+    Set-ItemProperty -Path $overridePath -Name "(Default)" -Value $cmd
+    Remove-ItemProperty -Path $overridePath -Name "DelegateExecute" -ErrorAction SilentlyContinue
+
+    Write-Output "Redirected $lockedProgId ($Target) -> $ProgId via HKCU\Software\Classes"
+}
+
+function Reset-ClassesFallback {
+    [CmdletBinding()]
+    param (
+        [Parameter(Mandatory = $true)]
+        [string]$LockedProgId
+    )
+
+    $overridePath = "HKCU:\Software\Classes\$LockedProgId"
+    if (Test-Path $overridePath) {
+        Remove-Item -Path $overridePath -Recurse -Force
+        Write-Output "Removed HKCU\Software\Classes override for $LockedProgId"
+    }
+}
