@@ -44,6 +44,161 @@
 
 
 
+function Update-ShellAssociations {
+  $code = @'
+    [System.Runtime.InteropServices.DllImport("Shell32.dll")]
+    private static extern int SHChangeNotify(int eventId, int flags, IntPtr item1, IntPtr item2);
+    public static void Refresh() {
+      SHChangeNotify(0x8000000, 0, IntPtr.Zero, IntPtr.Zero);
+    }
+'@
+
+  try {
+    Add-Type -MemberDefinition $code -Namespace SHChange -Name Notify -ErrorAction Stop
+  }
+  catch {}
+
+  try {
+    [SHChange.Notify]::Refresh()
+  }
+  catch {}
+}
+
+function Get-UserChoiceLatestProgId {
+  [CmdletBinding()]
+  param (
+    [Parameter(Mandatory = $true)]
+    [string]$Target,
+    [switch]$Protocol
+  )
+
+  $basePath = if ($Protocol) {
+    "HKCU:\Software\Microsoft\Windows\Shell\Associations\UrlAssociations\$Target\UserChoiceLatest\ProgId"
+  }
+  else {
+    "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\$Target\UserChoiceLatest\ProgId"
+  }
+
+  (Get-ItemProperty -Path $basePath -ErrorAction SilentlyContinue).ProgId
+}
+
+function Write-AssociationToasts {
+  [CmdletBinding()]
+  param (
+    [Parameter(Mandatory = $true)]
+    [string]$Target,
+    [string]$ProgId,
+    [switch]$Protocol
+  )
+
+  $toastsKey = "HKEY_CURRENT_USER\SOFTWARE\Microsoft\Windows\CurrentVersion\ApplicationAssociationToasts"
+  $toastsPath = "HKCU:\Software\Microsoft\Windows\CurrentVersion\ApplicationAssociationToasts"
+  $psProps = @("PSPath", "PSParentPath", "PSChildName", "PSDrive", "PSProvider")
+  $handlers = New-Object System.Collections.Generic.HashSet[string]([System.StringComparer]::OrdinalIgnoreCase)
+
+  if ($ProgId) {
+    [void]$handlers.Add($ProgId)
+  }
+
+  $capSubKey = if ($Protocol) { "URLAssociations" } else { "FileAssociations" }
+
+  if (-not $Protocol) {
+    foreach ($root in @("HKLM:\SOFTWARE\Classes\$Target\OpenWithList\*", "HKCU:\Software\Classes\$Target\OpenWithList\*")) {
+      Get-ChildItem -Path $root -ErrorAction SilentlyContinue | ForEach-Object {
+        if ($_.PSChildName) { [void]$handlers.Add("Applications\$($_.PSChildName)") }
+      }
+    }
+
+    foreach ($root in @(
+        "HKLM:\SOFTWARE\Classes\$Target\OpenWithProgids",
+        "HKCU:\Software\Classes\$Target\OpenWithProgids",
+        "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\$Target\OpenWithProgids"
+      )) {
+      $item = Get-ItemProperty -Path $root -ErrorAction SilentlyContinue
+      if ($item) {
+        foreach ($prop in $item.PSObject.Properties) {
+          if ($psProps -notcontains $prop.Name -and $prop.Name -ne "(default)" -and $prop.Name) {
+            [void]$handlers.Add($prop.Name)
+          }
+        }
+      }
+    }
+
+    $owl = Get-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\$Target\OpenWithList" -ErrorAction SilentlyContinue
+    if ($owl) {
+      foreach ($prop in $owl.PSObject.Properties) {
+        if ($psProps -notcontains $prop.Name -and $prop.Name -ne "MRUList" -and $prop.Value) {
+          [void]$handlers.Add("Applications\$($prop.Value)")
+        }
+      }
+    }
+  }
+
+  Get-ChildItem -Path "HKLM:\SOFTWARE\Clients\StartMenuInternet\*", "HKCU:\SOFTWARE\Clients\StartMenuInternet\*" -ErrorAction SilentlyContinue |
+  ForEach-Object {
+    $val = (Get-ItemProperty -Path "$($_.PSPath)\Capabilities\$capSubKey" -ErrorAction SilentlyContinue).$Target
+    if ($val) { [void]$handlers.Add($val) }
+  }
+
+  foreach ($raRoot in @("HKLM:\SOFTWARE\RegisteredApplications", "HKCU:\SOFTWARE\RegisteredApplications")) {
+    $ra = Get-ItemProperty -Path $raRoot -ErrorAction SilentlyContinue
+    if ($ra) {
+      $hivePrefix = if ($raRoot -like "HKLM:*") { "HKLM:\" } else { "HKCU:\" }
+      foreach ($prop in $ra.PSObject.Properties) {
+        if ($psProps -notcontains $prop.Name -and $prop.Value) {
+          $val = (Get-ItemProperty -Path "$hivePrefix$($prop.Value)\$capSubKey" -ErrorAction SilentlyContinue).$Target
+          if ($val) { [void]$handlers.Add($val) }
+        }
+      }
+    }
+  }
+
+  $existing = Get-ItemProperty -Path $toastsPath -ErrorAction SilentlyContinue
+  foreach ($handler in $handlers) {
+    $toastName = "${handler}_${Target}"
+    $currentVal = if ($existing) { $existing.$toastName } else { $null }
+    if ($null -eq $currentVal -or $currentVal -ne 0) {
+      try {
+        [Microsoft.Win32.Registry]::SetValue($toastsKey, $toastName, 0, [Microsoft.Win32.RegistryValueKind]::DWord)
+        Write-Verbose "Write Reg ApplicationAssociationToasts OK: $toastName"
+      }
+      catch {
+        Write-Verbose "Write Reg ApplicationAssociationToasts FAILED: $toastName"
+      }
+    }
+  }
+}
+
+function Get-ProgIdCommand {
+  [CmdletBinding()]
+  param (
+    [Parameter(Mandatory = $true)]
+    [string]$ProgId
+  )
+
+  $subKeyPath = "Software\Classes\$ProgId\shell\open\command"
+  foreach ($root in @([Microsoft.Win32.Registry]::CurrentUser, [Microsoft.Win32.Registry]::LocalMachine)) {
+    $key = $root.OpenSubKey($subKeyPath, $false)
+    if ($key) {
+      try {
+        $rawValue = $key.GetValue("", $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+        if ($rawValue) {
+          $kind = $key.GetValueKind("")
+          return [pscustomobject]@{
+            Value = $rawValue
+            Kind  = $kind
+          }
+        }
+      }
+      finally {
+        $key.Close()
+      }
+    }
+  }
+
+  return $null
+}
+
 function Get-FTA {
   [CmdletBinding()]
   param (
@@ -56,7 +211,10 @@ function Get-FTA {
   if ($Extension) {
     Write-Verbose "Get File Type Association for $Extension"
     
-    $assocFile = (Get-ItemProperty "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\$Extension\UserChoice" -ErrorAction SilentlyContinue).ProgId
+    $assocFile = Get-UserChoiceLatestProgId -Target $Extension
+    if (-not $assocFile) {
+      $assocFile = (Get-ItemProperty "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\$Extension\UserChoice" -ErrorAction SilentlyContinue).ProgId
+    }
     Write-Output $assocFile
   }
   else {
@@ -64,7 +222,10 @@ function Get-FTA {
 
     $assocList = Get-ChildItem HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\* |
     ForEach-Object {
-      $progId = (Get-ItemProperty "$($_.PSParentPath)\$($_.PSChildName)\UserChoice" -ErrorAction SilentlyContinue).ProgId
+      $progId = Get-UserChoiceLatestProgId -Target $_.PSChildName
+      if (-not $progId) {
+        $progId = (Get-ItemProperty "$($_.PSParentPath)\$($_.PSChildName)\UserChoice" -ErrorAction SilentlyContinue).ProgId
+      }
       if ($progId) {
         "$($_.PSChildName), $progId"
       }
@@ -85,7 +246,10 @@ function Get-PTA {
   if ($Protocol) {
     Write-Verbose "Get Protocol Type Association for $Protocol"
 
-    $assocFile = (Get-ItemProperty "HKCU:\Software\Microsoft\Windows\Shell\Associations\UrlAssociations\$Protocol\UserChoice" -ErrorAction SilentlyContinue).ProgId
+    $assocFile = Get-UserChoiceLatestProgId -Target $Protocol -Protocol
+    if (-not $assocFile) {
+      $assocFile = (Get-ItemProperty "HKCU:\Software\Microsoft\Windows\Shell\Associations\UrlAssociations\$Protocol\UserChoice" -ErrorAction SilentlyContinue).ProgId
+    }
     Write-Output $assocFile
   }
   else {
@@ -93,7 +257,10 @@ function Get-PTA {
 
     $assocList = Get-ChildItem HKCU:\Software\Microsoft\Windows\Shell\Associations\UrlAssociations\* |
     ForEach-Object {
-      $progId = (Get-ItemProperty "$($_.PSParentPath)\$($_.PSChildName)\UserChoice" -ErrorAction SilentlyContinue).ProgId
+      $progId = Get-UserChoiceLatestProgId -Target $_.PSChildName -Protocol
+      if (-not $progId) {
+        $progId = (Get-ItemProperty "$($_.PSParentPath)\$($_.PSChildName)\UserChoice" -ErrorAction SilentlyContinue).ProgId
+      }
       if ($progId) {
         "$($_.PSChildName), $progId"
       }
@@ -209,58 +376,7 @@ function Remove-FTA {
     catch {} 
   } 
 
-  function local:Update-Registry {
-    $code = @'
-    [System.Runtime.InteropServices.DllImport("Shell32.dll")] 
-    private static extern int SHChangeNotify(int eventId, int flags, IntPtr item1, IntPtr item2);
-    public static void Refresh() {
-        SHChangeNotify(0x8000000, 0, IntPtr.Zero, IntPtr.Zero);    
-    }
-'@ 
-
-    try {
-      Add-Type -MemberDefinition $code -Namespace SHChange -Name Notify
-    }
-    catch {}
-
-    try {
-      [SHChange.Notify]::Refresh()
-    }
-    catch {} 
-  }
-
-  if (Test-Path -Path $ProgramPath) {
-    $ProgId = "SFTA." + [System.IO.Path]::GetFileNameWithoutExtension($ProgramPath).replace(" ", "") + $Extension
-  }
-  else {
-    $ProgId = $ProgramPath
-  }
-
-  try {
-    $keyPath = "Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\$Extension\UserChoice"
-    Write-Verbose "Remove User UserChoice Key If Exist: $keyPath"
-    Remove-UserChoiceKey $keyPath
-
-    $keyPath = "HKCU:\SOFTWARE\Classes\$ProgId"
-    Write-Verbose "Remove Key If Exist: $keyPath"
-    Remove-Item -Path $keyPath -Recurse -ErrorAction Stop | Out-Null
-    
-  }
-  catch {
-    Write-Verbose "Key No Exist: $keyPath"
-  }
-
-  try {
-    $keyPath = "HKCU:\SOFTWARE\Classes\$Extension\OpenWithProgids"
-    Write-Verbose "Remove Property If Exist: $keyPath Property $ProgId"
-    Remove-ItemProperty -Path $keyPath -Name $ProgId -ErrorAction Stop | Out-Null
-    
-  }
-  catch {
-    Write-Verbose "Property No Exist: $keyPath Property: $ProgId"
-  } 
-
-  Update-Registry
+  Update-ShellAssociations
   Write-Output "Removed: $ProgId" 
 }
 
@@ -292,80 +408,6 @@ function Set-FTA {
   Write-Verbose "ProgId: $ProgId"
   Write-Verbose "Extension/Protocol: $Extension"
 
-  
-  #Write required Application Ids to ApplicationAssociationToasts
-  #When more than one application associated with an Extension/Protocol is installed ApplicationAssociationToasts need to be updated
-  function local:Write-RequiredApplicationAssociationToasts {
-    param (
-      [Parameter( Position = 0, Mandatory = $True )]
-      [String]
-      $ProgId,
-
-      [Parameter( Position = 1, Mandatory = $True )]
-      [String]
-      $Extension
-    )
-    
-    try {
-      $keyPath = "HKEY_CURRENT_USER\SOFTWARE\Microsoft\Windows\CurrentVersion\ApplicationAssociationToasts"
-      [Microsoft.Win32.Registry]::SetValue($keyPath, $ProgId + "_" + $Extension, 0x0) 
-      Write-Verbose ("Write Reg ApplicationAssociationToasts OK: " + $ProgId + "_" + $Extension)
-    }
-    catch {
-      Write-Verbose ("Write Reg ApplicationAssociationToasts FAILED: " + $ProgId + "_" + $Extension)
-    }
-    
-    $allApplicationAssociationToasts = Get-ChildItem -Path HKLM:\SOFTWARE\Classes\$Extension\OpenWithList\* -ErrorAction SilentlyContinue | 
-    ForEach-Object {
-      "Applications\$($_.PSChildName)"
-    }
-
-    $allApplicationAssociationToasts += @(
-      ForEach ($item in (Get-ItemProperty -Path HKLM:\SOFTWARE\Classes\$Extension\OpenWithProgids -ErrorAction SilentlyContinue).PSObject.Properties ) {
-        if ([string]::IsNullOrEmpty($item.Value) -and $item -ne "(default)") {
-          $item.Name
-        }
-      })
-
-    
-    $allApplicationAssociationToasts += Get-ChildItem -Path HKLM:SOFTWARE\Clients\StartMenuInternet\* , HKCU:SOFTWARE\Clients\StartMenuInternet\* -ErrorAction SilentlyContinue | 
-    ForEach-Object {
-    (Get-ItemProperty ("$($_.PSPath)\Capabilities\" + (@("URLAssociations", "FileAssociations") | Select-Object -Index $Extension.Contains("."))) -ErrorAction SilentlyContinue).$Extension
-    }
-    
-    $allApplicationAssociationToasts | 
-    ForEach-Object { if ($_) {
-        if (Set-ItemProperty HKCU:\Software\Microsoft\Windows\CurrentVersion\ApplicationAssociationToasts $_"_"$Extension -Value 0 -Type DWord -ErrorAction SilentlyContinue -PassThru) {
-          Write-Verbose  ("Write Reg ApplicationAssociationToastsList OK: " + $_ + "_" + $Extension)
-        }
-        else {
-          Write-Verbose  ("Write Reg ApplicationAssociationToastsList FAILED: " + $_ + "_" + $Extension)
-        }
-      } 
-    }
-
-  }
-
-  function local:Update-RegistryChanges {
-    $code = @'
-    [System.Runtime.InteropServices.DllImport("Shell32.dll")] 
-    private static extern int SHChangeNotify(int eventId, int flags, IntPtr item1, IntPtr item2);
-    public static void Refresh() {
-        SHChangeNotify(0x8000000, 0, IntPtr.Zero, IntPtr.Zero);    
-    }
-'@ 
-
-    try {
-      Add-Type -MemberDefinition $code -Namespace SHChange -Name Notify
-    }
-    catch {}
-
-    try {
-      [SHChange.Notify]::Refresh()
-    }
-    catch {} 
-  }
-  
 
   function local:Set-Icon {
     param (
@@ -726,27 +768,49 @@ function Set-FTA {
   $progHash = Get-Hash $baseInfo
   Write-Verbose "Hash: $progHash"
   
-  #Write AssociationToasts List
-  Write-RequiredApplicationAssociationToasts $ProgId $Extension
+  $isProtocol = -not $Extension.Contains(".")
 
-  #Handle Extension Or Protocol
-  if ($Extension.Contains(".")) {
-    Write-Verbose "Write Registry Extension: $Extension"
-    Write-ExtensionKeys $ProgId $Extension $progHash
+  # Write AssociationToasts entries so Windows 11 does not prompt "Select an app" on open
+  Write-AssociationToasts -Target $Extension -ProgId $ProgId -Protocol:$isProtocol
 
+  $lockedProgId = Get-UserChoiceLatestProgId -Target $Extension -Protocol:$isProtocol
+
+  # Handle Extension Or Protocol in legacy UserChoice
+  try {
+    if (-not $isProtocol) {
+      Write-Verbose "Write Registry Extension: $Extension"
+      Write-ExtensionKeys $ProgId $Extension $progHash
+    }
+    else {
+      Write-Verbose "Write Registry Protocol: $Extension"
+      Write-ProtocolKeys $ProgId $Extension $progHash
+    }
   }
-  else {
-    Write-Verbose "Write Registry Protocol: $Extension"
-    Write-ProtocolKeys $ProgId $Extension $progHash
+  catch {
+    if ($lockedProgId) {
+      Write-Warning "Legacy UserChoice write failed for $Extension ($($_.Exception.Message)); continuing with HKCU\Software\Classes fallback for UserChoiceLatest ($lockedProgId)."
+    }
+    else {
+      throw
+    }
   }
 
-   
+  # Windows 11 24H2/26H2: redirect active UserChoiceLatest ProgId via HKCU\Software\Classes
+  if ($lockedProgId) {
+    if ($lockedProgId -eq $ProgId) {
+      Reset-ClassesFallback -LockedProgId $lockedProgId
+    }
+    else {
+      Set-ClassesFallback -ProgId $ProgId -Target $Extension -Protocol:$isProtocol
+    }
+  }
+
   if ($Icon) {
     Write-Verbose  "Set Icon: $Icon"
     Set-Icon $ProgId $Icon
   }
 
-  Update-RegistryChanges 
+  Update-ShellAssociations
 
 }
 
@@ -762,8 +826,95 @@ function Set-PTA {
     $Protocol,
       
     [String]
-    $Icon
+    $Icon,
+
+    [switch]
+    $DomainSID
   )
 
-  Set-FTA -ProgId $ProgId -Protocol $Protocol -Icon $Icon
+  Set-FTA -ProgId $ProgId -Protocol $Protocol -Icon $Icon -DomainSID:$DomainSID
+}
+
+function Set-ClassesFallback {
+  [CmdletBinding()]
+  param (
+    [Parameter(Mandatory = $true)]
+    [string]$ProgId,
+    [Parameter(Mandatory = $true)]
+    [string]$Target,
+    [switch]$Protocol
+  )
+
+  $lockedProgId = Get-UserChoiceLatestProgId -Target $Target -Protocol:$Protocol
+  if (-not $lockedProgId) {
+    Write-Warning "No UserChoiceLatest lock found for $Target; standard Set-FTA / Set-PTA is sufficient."
+    return
+  }
+  if ($lockedProgId -eq $ProgId) {
+    Reset-ClassesFallback -LockedProgId $lockedProgId
+    Write-Verbose "$Target is already bound to $ProgId."
+    return
+  }
+
+  $cmdInfo = Get-ProgIdCommand -ProgId $ProgId
+  if (-not $cmdInfo) {
+    throw "Could not resolve shell\open\command for target ProgId: $ProgId"
+  }
+
+  $overrideRegPath = "HKEY_CURRENT_USER\Software\Classes\$lockedProgId\shell\open\command"
+  [Microsoft.Win32.Registry]::SetValue($overrideRegPath, "", $cmdInfo.Value, $cmdInfo.Kind)
+
+  $cmdKey = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey("Software\Classes\$lockedProgId\shell\open\command", $true)
+  if ($cmdKey) {
+    try {
+      $cmdKey.DeleteValue("DelegateExecute", $false)
+    }
+    finally {
+      $cmdKey.Close()
+    }
+  }
+
+  Write-AssociationToasts -Target $Target -ProgId $ProgId -Protocol:$Protocol
+  Update-ShellAssociations
+
+  Write-Output "Redirected $lockedProgId ($Target) -> $ProgId via HKCU\Software\Classes"
+}
+
+function Reset-ClassesFallback {
+  [CmdletBinding()]
+  param (
+    [Parameter(Mandatory = $true)]
+    [string]$LockedProgId
+  )
+
+  $commandPath = "HKCU:\Software\Classes\$LockedProgId\shell\open\command"
+  $removed = $false
+
+  if (Test-Path -LiteralPath $commandPath) {
+    Remove-Item -LiteralPath $commandPath -Recurse -Force
+    $removed = $true
+  }
+
+  # Prune empty parent keys without deleting unrelated custom metadata (e.g. DefaultIcon)
+  foreach ($parent in @(
+      "HKCU:\Software\Classes\$LockedProgId\shell\open",
+      "HKCU:\Software\Classes\$LockedProgId\shell",
+      "HKCU:\Software\Classes\$LockedProgId"
+    )) {
+    if (Test-Path -LiteralPath $parent) {
+      $key = Get-Item -LiteralPath $parent -ErrorAction SilentlyContinue
+      if ($key -and $key.SubKeyCount -eq 0 -and $key.ValueCount -eq 0) {
+        Remove-Item -LiteralPath $parent -Force
+        $removed = $true
+      }
+      else {
+        break
+      }
+    }
+  }
+
+  if ($removed) {
+    Update-ShellAssociations
+    Write-Output "Removed HKCU\Software\Classes override for $LockedProgId"
+  }
 }

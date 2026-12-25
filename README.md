@@ -71,6 +71,32 @@ powershell -ExecutionPolicy Bypass -command "& { [Net.ServicePointManager]::Secu
 
 ```
 
+### Windows 11 24H2 / 26H2 (`UserChoiceLatest` Fallback)
+
+On Windows 11 builds where `UserChoiceLatest` overrides legacy `UserChoice`, existing commands automatically detect and handle it:
+
+- `Get-FTA` and `Get-PTA` read `UserChoiceLatest\ProgId` first and fall back to legacy `UserChoice`.
+- `Set-FTA` and `Set-PTA` write missing `ApplicationAssociationToasts` entries (preventing the **Select an app** popup from newly registered handlers), apply the `HKCU\Software\Classes\<LockedProgId>\shell\open\command` fallback when `UserChoiceLatest` locks the target to another `ProgId`, preserve `REG_EXPAND_SZ` command values, remove `DelegateExecute` on the override key, and notify the shell via `SHChangeNotify`.
+- Setting the association back to the locked `ProgId` removes the override automatically.
+
+```powershell
+. .\SFTA.ps1
+Set-PTA ChromeHTML http
+Set-PTA ChromeHTML https
+Set-FTA ChromeHTML .htm
+Set-FTA ChromeHTML .html
+Set-FTA ChromeHTML .mhtml
+```
+
+To use the fallback directly or revert a redirect:
+
+```powershell
+Set-ClassesFallback -ProgId ChromeHTML -Target .mhtml
+Reset-ClassesFallback -LockedProgId MSEdgeMHT
+```
+
+> **Note:** The `HKCU\Software\Classes` fallback redirects the launch command (`shell\open\command`) so opening files and links launches the target app directly without disabling `UCPD` or forging a `UserChoiceLatest` hash. Windows UI metadata (Default Apps / Open With labels and icons) continues to show the locked `ProgId` from `UserChoiceLatest`.
+
 
 
 ## Release History
